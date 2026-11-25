@@ -1,0 +1,176 @@
+---
+- name: Allow Flannel VXLAN between cluster nodes
+  hosts: cluster
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Allow UDP 8472 from each peer node
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="8472" protocol="udp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['cluster'] }}"
+      when: item != inventory_hostname
+
+    - name: Allow workers to reach the Kubernetes API
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="6443" protocol="tcp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['existing_workers'] + groups['new_worker'] }}"
+      when: "'control_plane' in group_names"
+
+    - name: Install qemu-guest
+      ansible.builtin.dnf:
+        name:
+          - qemu-guest-agent
+        state: present
+
+
+- name: Provision and join the new Kubernetes worker
+  hosts: new_worker
+  become: true
+  gather_facts: false
+
+  vars:
+    kube_ver: v1.37
+    kube_patch: "1.37.2"
+    kube_repo: "https://pkgs.k8s.io/core:/stable:/{{ kube_ver }}/rpm"
+    crio_repo: "https://download.opensuse.org/repositories/isv:/cri-o:/stable:/{{ kube_ver }}/rpm"
+    control_plane: "{{ groups['control_plane'][0] }}"
+    control_plane_ip: "{{ hostvars[control_plane].cluster_ip }}"
+
+  tasks:
+    - name: Disable SELinux for this lab worker
+      ansible.posix.selinux:
+        state: disabled
+        update_kernel_param: true
+      register: selinux_cfg
+
+    - name: Reboot if required to apply the SELinux change
+      ansible.builtin.reboot:
+      when: selinux_cfg.reboot_required
+
+    - name: Add Kubernetes repository
+      ansible.builtin.yum_repository:
+        name: kubernetes
+        description: "Kubernetes {{ kube_ver }}"
+        file: external_repos
+        baseurl: "{{ kube_repo }}"
+        enabled: true
+        gpgcheck: true
+        gpgkey: "{{ kube_repo }}/repodata/repomd.xml.key"
+
+    - name: Add CRI-O repository
+      ansible.builtin.yum_repository:
+        name: cri-o
+        description: "CRI-O {{ kube_ver }}"
+        file: external_repos
+        baseurl: "{{ crio_repo }}"
+        enabled: true
+        gpgcheck: true
+        gpgkey: "{{ crio_repo }}/repodata/repomd.xml.key"
+
+    - name: Get the running kernel release after any reboot
+      ansible.builtin.command: uname -r
+      register: running_kernel
+      changed_when: false
+
+    - name: Install Kubernetes, CRI-O, and kernel modules
+      ansible.builtin.dnf:
+        name:
+          - "kernel-modules-extra-{{ running_kernel.stdout }}"
+          - container-selinux
+          - cri-o
+          - "kubelet-{{ kube_patch }}"
+          - "kubeadm-{{ kube_patch }}"
+          - "kubectl-{{ kube_patch }}"
+          - kubernetes-cni
+        state: present
+
+    - name: Load container and bridge networking modules now and at boot
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+        persistent: present
+      loop:
+        - overlay
+        - br_netfilter
+
+    - name: Enable IPv4 forwarding and bridge filtering
+      ansible.posix.sysctl:
+        name: "{{ item }}"
+        value: "1"
+        state: present
+        sysctl_set: true
+        sysctl_file: /etc/sysctl.d/99-kubernetes.conf
+      loop:
+        - net.ipv4.ip_forward
+        - net.bridge.bridge-nf-call-iptables
+
+    - name: Allow the control plane to reach the worker kubelet
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ control_plane_ip }}/32"
+          port port="10250" protocol="tcp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Trust traffic arriving through the lab pod interfaces
+      ansible.posix.firewalld:
+        zone: trusted
+        interface: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - cni0
+        - flannel.1
+
+    - name: Start and enable CRI-O
+      ansible.builtin.systemd_service:
+        name: crio
+        state: started
+        enabled: true
+
+    - name: Enable kubelet at boot
+      ansible.builtin.systemd_service:
+        name: kubelet
+        enabled: true
+
+    - name: Check whether this worker already has kubelet credentials
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Enroll the new worker
+      when: not kubelet_conf.stat.exists
+      block:
+        - name: Generate a short-lived join command on the control plane
+          ansible.builtin.command:
+            cmd: kubeadm token create --ttl 15m --print-join-command
+          delegate_to: "{{ control_plane }}"
+          register: kubeadm_join
+          no_log: true
+
+        - name: Join the worker using CRI-O
+          ansible.builtin.command:
+            cmd: >-
+              {{ kubeadm_join.stdout }}
+              --cri-socket=unix:///var/run/crio/crio.sock
+            creates: /etc/kubernetes/kubelet.conf
+          no_log: true

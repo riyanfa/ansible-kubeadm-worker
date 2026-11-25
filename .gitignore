@@ -1,0 +1,5 @@
+inv.ini
+inventory.ini
+*.retry
+.idea/
+.ansible/
