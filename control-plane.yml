@@ -1,0 +1,168 @@
+---
+- name: Set up the Kubernetes lab control plane
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    kube_ver: v1.37
+    kube_patch: "1.37.2"
+    kube_repo: "https://pkgs.k8s.io/core:/stable:/{{ kube_ver }}/rpm"
+    crio_repo: "https://download.opensuse.org/repositories/isv:/cri-o:/stable:/{{ kube_ver }}/rpm"
+    flannel_version: v0.28.11
+
+  tasks:
+    - name: Check for an existing kubeadm control plane
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: admin_conf
+
+    - name: Check existing control plane health before making changes
+      ansible.builtin.command: kubectl get --raw=/readyz
+      changed_when: false
+      when: admin_conf.stat.exists
+
+    - name: Prepare a fresh AlmaLinux control plane
+      when: not admin_conf.stat.exists
+      block:
+        - name: Set SELinux to permissive for the lab
+          ansible.posix.selinux:
+            policy: targeted
+            state: permissive
+
+        - name: Add Kubernetes repository
+          ansible.builtin.yum_repository:
+            name: kubernetes
+            description: "Kubernetes {{ kube_ver }}"
+            file: external_repos
+            baseurl: "{{ kube_repo }}"
+            enabled: true
+            gpgcheck: true
+            gpgkey: "{{ kube_repo }}/repodata/repomd.xml.key"
+
+        - name: Add CRI-O repository
+          ansible.builtin.yum_repository:
+            name: cri-o
+            description: "CRI-O {{ kube_ver }}"
+            file: external_repos
+            baseurl: "{{ crio_repo }}"
+            enabled: true
+            gpgcheck: true
+            gpgkey: "{{ crio_repo }}/repodata/repomd.xml.key"
+
+        - name: Get the running kernel release after any reboot
+          ansible.builtin.command: uname -r
+          register: running_kernel
+          changed_when: false
+
+        - name: Install Kubernetes, CRI-O, and kernel modules
+          ansible.builtin.dnf:
+            name:
+              - "kernel-modules-extra-{{ running_kernel.stdout }}"
+              - container-selinux
+              - cri-o
+              - "kubelet-{{ kube_patch }}"
+              - "kubeadm-{{ kube_patch }}"
+              - "kubectl-{{ kube_patch }}"
+              - kubernetes-cni
+            state: present
+
+        - name: Load container and bridge networking modules now and at boot
+          community.general.modprobe:
+            name: "{{ item }}"
+            state: present
+            persistent: present
+          loop:
+            - overlay
+            - br_netfilter
+
+        - name: Enable IPv4 forwarding and bridge filtering
+          ansible.posix.sysctl:
+            name: "{{ item }}"
+            value: "1"
+            state: present
+            sysctl_set: true
+            sysctl_file: /etc/sysctl.d/99-kubernetes.conf
+          loop:
+            - net.ipv4.ip_forward
+            - net.bridge.bridge-nf-call-iptables
+
+        - name: Trust traffic arriving through the lab pod interfaces
+          ansible.posix.firewalld:
+            zone: trusted
+            interface: "{{ item }}"
+            permanent: true
+            immediate: true
+            state: enabled
+          loop:
+            - cni0
+            - flannel.1
+
+        - name: Start and enable CRI-O
+          ansible.builtin.systemd_service:
+            name: crio
+            state: started
+            enabled: true
+
+        - name: Enable kubelet at boot
+          ansible.builtin.systemd_service:
+            name: kubelet
+            enabled: true
+
+    - name: Allow UDP 8472 from each peer node
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="8472" protocol="udp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['cluster'] }}"
+      when: item != inventory_hostname
+
+    - name: Allow workers to reach the Kubernetes API
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="6443" protocol="tcp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['existing_workers'] + groups['new_worker'] }}"
+
+    - name: Initialize the control plane
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - init
+          - "--apiserver-advertise-address={{ cluster_ip }}"
+          - "--kubernetes-version=v{{ kube_patch }}"
+          - --pod-network-cidr=10.244.0.0/16
+          - --cri-socket=unix:///var/run/crio/crio.sock
+          - --skip-token-print
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Check for the Flannel DaemonSet
+      ansible.builtin.command: kubectl -n kube-flannel get ds kube-flannel-ds --ignore-not-found -o name
+      register: flannel_ds
+      changed_when: false
+
+    - name: Install Flannel
+      ansible.builtin.command:
+        cmd: >-
+          kubectl apply -f
+          https://github.com/flannel-io/flannel/releases/download/{{ flannel_version }}/kube-flannel.yml
+      when: flannel_ds.stdout == ''
+
+    - name: Wait for Flannel
+      ansible.builtin.command: kubectl -n kube-flannel rollout status ds/kube-flannel-ds --timeout=5m
+      changed_when: false
+
+    - name: Wait for cluster DNS
+      ansible.builtin.command: kubectl -n kube-system rollout status deployment/coredns --timeout=5m
+      changed_when: false
