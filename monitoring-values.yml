@@ -1,0 +1,21 @@
+---
+fullnameOverride: monitoring
+
+grafana:
+  sidecar:
+    datasources:
+      alertmanager:
+        enabled: true
+
+# The kubeadm setup leaves these metrics listeners on loopback.
+kubeEtcd:
+  enabled: false
+
+kubeScheduler:
+  enabled: false
+
+kubeControllerManager:
+  enabled: false
+
+kubeProxy:
+  enabled: false
