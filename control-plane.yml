@@ -10,7 +10,9 @@
     kube_patch: "1.37.2"
     kube_repo: "https://pkgs.k8s.io/core:/stable:/{{ kube_ver }}/rpm"
     crio_repo: "https://download.opensuse.org/repositories/isv:/cri-o:/stable:/{{ kube_ver }}/rpm"
+    pod_cidr: "10.244.0.0/16"
     flannel_version: v0.28.11
+    calico_version: v3.33.1
 
   tasks:
     - name: Check for an existing kubeadm control plane
@@ -88,16 +90,21 @@
             - net.ipv4.ip_forward
             - net.bridge.bridge-nf-call-iptables
 
-        - name: Trust traffic arriving through the lab pod interfaces
+        - name: Trust Calico pod traffic
           ansible.posix.firewalld:
             zone: trusted
-            interface: "{{ item }}"
+            source: "{{ pod_cidr }}"
             permanent: true
             immediate: true
             state: enabled
-          loop:
-            - cni0
-            - flannel.1
+
+        - name: Trust the Calico VXLAN interface
+          ansible.posix.firewalld:
+            zone: trusted
+            interface: vxlan.calico
+            permanent: true
+            immediate: true
+            state: enabled
 
         - name: Start and enable CRI-O
           ansible.builtin.systemd_service:
@@ -110,13 +117,52 @@
             name: kubelet
             enabled: true
 
-    - name: Allow UDP 8472 from each peer node
+    - name: Allow UDP 4789 from each peer node
       ansible.posix.firewalld:
         zone: public
         rich_rule: >-
           rule family="ipv4"
           source address="{{ hostvars[item].cluster_ip }}/32"
-          port port="8472" protocol="udp" accept
+          port port="4789" protocol="udp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['cluster'] }}"
+      when: item != inventory_hostname
+
+    - name: Allow TCP 10250 (kubelet) from each peer node
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="10250" protocol="tcp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['cluster'] }}"
+      when: item != inventory_hostname
+
+    - name: Allow TCP 5473 from each peer node
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="5473" protocol="tcp" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ groups['cluster'] }}"
+      when: item != inventory_hostname
+
+    - name: Allow TCP 179 from each peer node
+      ansible.posix.firewalld:
+        zone: public
+        rich_rule: >-
+          rule family="ipv4"
+          source address="{{ hostvars[item].cluster_ip }}/32"
+          port port="179" protocol="tcp" accept
         permanent: true
         immediate: true
         state: enabled
@@ -142,7 +188,7 @@
           - init
           - "--apiserver-advertise-address={{ cluster_ip }}"
           - "--kubernetes-version=v{{ kube_patch }}"
-          - --pod-network-cidr=10.244.0.0/16
+          - "--pod-network-cidr={{ pod_cidr }}"
           - --cri-socket=unix:///var/run/crio/crio.sock
           - --skip-token-print
         creates: /etc/kubernetes/admin.conf
@@ -152,17 +198,58 @@
       register: flannel_ds
       changed_when: false
 
-    - name: Install Flannel
-      ansible.builtin.command:
-        cmd: >-
-          kubectl apply -f
-          https://github.com/flannel-io/flannel/releases/download/{{ flannel_version }}/kube-flannel.yml
-      when: flannel_ds.stdout == ''
+    - name: Apply Calico crd manifest to the cluster.
+      kubernetes.core.k8s:
+        state: present
+        src: https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/v3_projectcalico_org.yaml
+        kubeconfig: /home/riyan/.kube/config
+      delegate_to: localhost
+      become: false
+    - name: Apply Tigera Operator manifest to the cluster.
+      kubernetes.core.k8s:
+        state: present
+        src: https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/tigera-operator.yaml
+        kubeconfig: /home/riyan/.kube/config
+      delegate_to: localhost
+      become: false
+    - name: Apply Calico custom resources
+      kubernetes.core.k8s:
+        state: present
+        kubeconfig: /home/riyan/.kube/config
+        definition:
+          - apiVersion: operator.tigera.io/v1
+            kind: Installation
+            metadata:
+              name: default
+            spec:
+              calicoNetwork:
+                ipPools:
+                  - name: default-ipv4-ippool
+                    blockSize: 26
+                    cidr: "{{ pod_cidr }}"
+                    encapsulation: VXLANCrossSubnet
+                    natOutgoing: Enabled
+                    nodeSelector: all()
+          - apiVersion: operator.tigera.io/v1
+            kind: APIServer
+            metadata:
+              name: default
+            spec: {}
+          - apiVersion: operator.tigera.io/v1
+            kind: Goldmane
+            metadata:
+              name: default
+          - apiVersion: operator.tigera.io/v1
+            kind: Whisker
+            metadata:
+              name: default
+      delegate_to: localhost
+      become: false
 
-    - name: Wait for Flannel
-      ansible.builtin.command: kubectl -n kube-flannel rollout status ds/kube-flannel-ds --timeout=5m
-      changed_when: false
-
-    - name: Wait for cluster DNS
-      ansible.builtin.command: kubectl -n kube-system rollout status deployment/coredns --timeout=5m
-      changed_when: false
+#    - name: Wait for Flannel
+#      ansible.builtin.command: kubectl -n kube-flannel rollout status ds/kube-flannel-ds --timeout=5m
+#      changed_when: false
+#
+#    - name: Wait for cluster DNS
+#      ansible.builtin.command: kubectl -n kube-system rollout status deployment/coredns --timeout=5m
+#      changed_when: false
